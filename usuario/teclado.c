@@ -248,7 +248,7 @@ static void scancode(u8 sc)
         else poe_unicode(acento(morta));                   /* não combina: o acento e a letra */
         morta = 0;
     }
-    if (kb_alt && c < 0x80 && c >= ' ') poe_byte('\033');  /* Alt+tecla = Esc e a tecla */
+    if (kb_alt && c < 0x80 && (c >= ' ' || c == '\t')) poe_byte('\033');  /* Alt+tecla = Esc e a tecla */
     poe_unicode(c);
     fila_empurra();
 }

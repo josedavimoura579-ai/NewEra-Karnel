@@ -39,6 +39,8 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <dirent.h>
+#include <time.h>
 #include <grafico.h>
 #include <janela.h>
 #include "ulib.h"
@@ -49,6 +51,8 @@
 #define BARRA        28              /* a altura da barra de título */
 #define SOMBRA       6
 #define CTRL_Q       17
+#define PAINEL       36              /* a altura do painel (embaixo) */
+#define MAX_APPS     32
 
 typedef struct {
     int   usada, id, fd;
@@ -57,7 +61,17 @@ typedef struct {
     gr_imagem_t conteudo;            /* os pontos que o programa desenha */
     char  titulo[48];
     int   redim;                     /* pode mudar de tamanho (JN_REDIMENSIONAVEL) */
+    int   minimizada, maximizada;
+    int   sx, sy, sl, sa;            /* o lugar e o tamanho de antes de maximizar */
 } janela_t;
+
+/* Os aplicativos do menu (os .app de /usr/share/aplicativos) */
+typedef struct { char nome[40], comando[64], categoria[24]; gr_imagem_t *icone; } app_t;
+static app_t apps[MAX_APPS];
+static int n_apps;
+static int menu_aberto, menu_sel = -1;
+static void abrir_app(app_t *a);
+static void sair(int codigo);
 
 static pthread_mutex_t g = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  mudou = PTHREAD_COND_INITIALIZER;
@@ -85,7 +99,13 @@ static ret_t contorno;                    /* o contorno do tamanho novo (l = 0: 
 
 static int L(janela_t *j) { return j->l + 2; }              /* a moldura inteira */
 static int A(janela_t *j) { return j->a + BARRA + 1; }
-static janela_t *frente(void) { return n_janelas ? ordem[n_janelas - 1] : NULL; }
+/* A da frente: a de cima que não está minimizada */
+static janela_t *frente(void)
+{
+    for (int i = n_janelas - 1; i >= 0; i--) if (!ordem[i]->minimizada) return ordem[i];
+    return NULL;
+}
+static int area_a(void) { return tela->altura - PAINEL; }   /* a área das janelas (acima do painel) */
 
 /* ------------------------------ Compor ---------------------------------- */
 
@@ -114,11 +134,191 @@ static void moldura(gr_imagem_t *v, janela_t *j, int x, int y)
     gr_disco(v, cx, cy, 8, ativa ? GR_RGB(220, 70, 60) : GR_RGB(110, 120, 140));
     gr_linha(v, cx - 3, cy - 3, cx + 3, cy + 3, GR_BRANCO);
     gr_linha(v, cx - 3, cy + 3, cx + 3, cy - 3, GR_BRANCO);
+    cx -= 24;                                                /* minimizar: um traço */
+    gr_disco(v, cx, cy, 8, GR_RGBA(255, 255, 255, ativa ? 50 : 30));
+    gr_preencher(v, cx - 4, cy + 2, 9, 2, GR_BRANCO);
+    if (j->redim) {                                          /* maximizar: um quadrado */
+        cx -= 24;
+        gr_disco(v, cx, cy, 8, GR_RGBA(255, 255, 255, ativa ? 50 : 30));
+        gr_retangulo(v, cx - 4, cy - 4, 9, 9, GR_BRANCO);
+        gr_preencher(v, cx - 4, cy - 4, 9, 2, GR_BRANCO);
+    }
     copiar_opaco(v, x + 1, y + BARRA, &j->conteudo);
     if (j->redim) {                                          /* o canto: três risquinhos */
         int bx = x + L(j) - 2, by = y + A(j) - 2;
         for (int k = 4; k <= 12; k += 4) gr_linha(v, bx - k, by, bx, by - k, GR_RGBA(90, 104, 130, 200));
     }
+}
+
+/* ------------------------------ O painel -------------------------------- */
+
+static int painel_y(void) { return tela->altura - PAINEL; }
+#define MENU_BOTAO_L  112
+#define RELOGIO_L     70
+#define SAIR_L        34
+
+/* Os botões das janelas: de MENU_BOTAO_L + 12 até antes do relógio */
+static int botao_l(int n)
+{
+    int espaco = tela->largura - MENU_BOTAO_L - 12 - RELOGIO_L - SAIR_L - 12;
+    int l = n ? espaco / n : 0;
+    return l > 180 ? 180 : l;
+}
+
+static int n_usadas(void)
+{
+    int n = 0;
+    for (int i = 0; i < MAX_JANELAS; i++) n += janelas[i].usada;
+    return n;
+}
+
+/* Escreve cortado num retângulo (para títulos compridos) */
+static void texto_em(gr_imagem_t *v, gr_fonte_t *f, int x, int y, int l, int a, const char *t, int tam, gr_cor c)
+{
+    if (x < 0 || y < 0 || l <= 0 || x + l > v->largura || y + a > v->altura) {   /* fora da vista: corta pelo gr_ */
+        gr_fonte_texto(v, f, x, y + (a - gr_fonte_altura(f, tam)) / 2, t, tam, c);
+        return;
+    }
+    gr_imagem_t r = { v->pontos + (size_t)y * v->passo + x, l, a, v->passo, 1 };
+    gr_fonte_texto(&r, f, 0, (a - gr_fonte_altura(f, tam)) / 2, t, tam, c);
+}
+
+static void painel(gr_imagem_t *v, int ox, int oy)
+{
+    int W = tela->largura, y = painel_y() + oy;
+    gr_degrade(v, ox, y, W, PAINEL, GR_RGB(14, 28, 56), GR_RGB(6, 13, 28), 1);
+    gr_preencher(v, ox, y, W, 1, GR_RGBA(46, 196, 214, 160));
+    /* o botão do menu: a logo e o nome */
+    if (menu_aberto) gr_preencher(v, ox + 4, y + 4, MENU_BOTAO_L, PAINEL - 8, GR_RGBA(46, 196, 214, 70));
+    static gr_imagem_t *logo;
+    static int tentou;
+    if (!tentou) { tentou = 1; logo = gr_carregar("/usr/share/nefs/exemplos/imagens/logo.png"); }
+    if (logo) gr_escalar(v, ox + 10, y + 6, 24, 24, logo);
+    gr_fonte_texto(v, negrito, ox + 40, y + 9, "Nova", 14, GR_BRANCO);
+    gr_fonte_texto(v, negrito, ox + 40 + gr_fonte_largura(negrito, "Nova", 14), y + 9, "Era", 14, GR_LARANJA);
+    /* as janelas abertas */
+    int n = n_usadas(), bl = botao_l(n), bx = ox + MENU_BOTAO_L + 12;
+    janela_t *f = frente();
+    for (int i = 0; i < MAX_JANELAS; i++) {
+        janela_t *j = &janelas[i];
+        if (!j->usada) continue;
+        gr_cor fundo_b = j == f ? GR_RGB(36, 87, 197) : j->minimizada ? GR_RGBA(255, 255, 255, 15) : GR_RGBA(255, 255, 255, 35);
+        gr_preencher(v, bx + 2, y + 5, bl - 4, PAINEL - 10, fundo_b);
+        if (j == f) gr_preencher(v, bx + 2, y + PAINEL - 7, bl - 4, 2, GR_CIANO);
+        texto_em(v, normal, bx + 10, y + 5, bl - 18, PAINEL - 10, j->titulo, 13,
+                 j->minimizada ? GR_RGB(150, 160, 180) : GR_BRANCO);
+        bx += bl;
+    }
+    /* o relógio e o botão de sair */
+    time_t agora = time(NULL);
+    struct tm *t = localtime(&agora);
+    char h[16], d[16];
+    snprintf(h, sizeof h, "%02d:%02d", t->tm_hour, t->tm_min);
+    snprintf(d, sizeof d, "%02d/%02d", t->tm_mday, t->tm_mon + 1);
+    int rx = ox + W - SAIR_L - RELOGIO_L;
+    gr_fonte_texto(v, negrito, rx + (RELOGIO_L - gr_fonte_largura(negrito, h, 14)) / 2, y + 3, h, 14, GR_BRANCO);
+    gr_fonte_texto(v, normal, rx + (RELOGIO_L - gr_fonte_largura(normal, d, 11)) / 2, y + 20, d, 11, GR_RGB(159, 179, 207));
+    int sx = ox + W - SAIR_L / 2 - 4, sy = y + PAINEL / 2;          /* sair: o símbolo de desligar */
+    gr_circulo(v, sx, sy, 7, GR_RGB(255, 130, 110));
+    gr_circulo(v, sx, sy, 6, GR_RGB(255, 130, 110));
+    gr_preencher(v, sx - 3, sy - 10, 7, 8, GR_RGB(10, 20, 42));
+    gr_preencher(v, sx - 1, sy - 10, 2, 9, GR_RGB(255, 130, 110));
+}
+
+/* ------------------------------ O menu ---------------------------------- */
+
+#define MENU_L     270
+#define CAT_A      24
+#define ITEM_A     34
+
+static int menu_altura(void)
+{
+    int a = 8, cats = 0;
+    for (int i = 0; i < n_apps; i++) if (!i || strcmp(apps[i].categoria, apps[i - 1].categoria)) cats++;
+    return a + cats * CAT_A + n_apps * ITEM_A + 6 + ITEM_A + 8;
+}
+static int menu_y(void) { return painel_y() - 4 - menu_altura(); }
+
+/* O item (0..n_apps-1; n_apps = "Sair") na altura y, ou -1 */
+static int menu_item(int x, int y)
+{
+    if (x < 6 || x >= 6 + MENU_L) return -1;
+    int yy = menu_y() + 8;
+    for (int i = 0; i < n_apps; i++) {
+        if (!i || strcmp(apps[i].categoria, apps[i - 1].categoria)) yy += CAT_A;
+        if (y >= yy && y < yy + ITEM_A) return i;
+        yy += ITEM_A;
+    }
+    yy += 6;
+    if (y >= yy && y < yy + ITEM_A) return n_apps;
+    return -1;
+}
+
+static void menu(gr_imagem_t *v, int ox, int oy)
+{
+    int x = 6 + ox, y = menu_y() + oy, a = menu_altura();
+    gr_preencher(v, x + 5, y + 6, MENU_L, a, GR_RGBA(0, 0, 0, 80));
+    gr_preencher(v, x, y, MENU_L, a, GR_RGBA(10, 22, 46, 245));
+    gr_retangulo(v, x, y, MENU_L, a, GR_RGBA(46, 196, 214, 170));
+    int yy = y + 8;
+    for (int i = 0; i < n_apps; i++) {
+        if (!i || strcmp(apps[i].categoria, apps[i - 1].categoria)) {
+            gr_fonte_texto(v, negrito, x + 14, yy + 6, apps[i].categoria, 12, GR_RGB(46, 196, 214));
+            yy += CAT_A;
+        }
+        if (i == menu_sel) gr_preencher(v, x + 4, yy, MENU_L - 8, ITEM_A, GR_RGBA(36, 87, 197, 200));
+        if (apps[i].icone) gr_escalar(v, x + 14, yy + 5, 24, 24, apps[i].icone);
+        gr_fonte_texto(v, normal, x + 48, yy + 8, apps[i].nome, 14, GR_BRANCO);
+        yy += ITEM_A;
+    }
+    gr_preencher(v, x + 10, yy + 2, MENU_L - 20, 1, GR_RGBA(255, 255, 255, 40));
+    yy += 6;
+    if (menu_sel == n_apps) gr_preencher(v, x + 4, yy, MENU_L - 8, ITEM_A, GR_RGBA(200, 60, 50, 200));
+    gr_fonte_texto(v, normal, x + 48, yy + 8, sessao ? "Sair da sessão" : "Sair", 14, GR_RGB(255, 170, 160));
+    gr_fonte_texto(v, normal, x + MENU_L - 92, yy + 10, "Alt+Tab, Ctrl+Q", 10, GR_RGB(120, 140, 170));
+}
+
+/* Lê os .app (nome=, comando=, categoria=, icone=) e ordena por categoria */
+static void ler_apps(void)
+{
+    DIR *d = opendir("/usr/share/aplicativos");
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) && n_apps < MAX_APPS) {
+        size_t k = strlen(e->d_name);
+        if (k < 5 || strcmp(e->d_name + k - 4, ".app")) continue;
+        char caminho[300], linha[160], icone[64] = "";
+        snprintf(caminho, sizeof caminho, "/usr/share/aplicativos/%s", e->d_name);
+        FILE *f = fopen(caminho, "r");
+        if (!f) continue;
+        app_t *a = &apps[n_apps];
+        memset(a, 0, sizeof *a);
+        strcpy(a->categoria, "Outros");
+        while (fgets(linha, sizeof linha, f)) {
+            linha[strcspn(linha, "\r\n")] = 0;
+            char *v = strchr(linha, '=');
+            if (!v || linha[0] == '#') continue;
+            *v++ = 0;
+            if (!strcmp(linha, "nome")) snprintf(a->nome, sizeof a->nome, "%s", v);
+            else if (!strcmp(linha, "comando")) snprintf(a->comando, sizeof a->comando, "%s", v);
+            else if (!strcmp(linha, "categoria")) snprintf(a->categoria, sizeof a->categoria, "%s", v);
+            else if (!strcmp(linha, "icone")) snprintf(icone, sizeof icone, "%s", v);
+        }
+        fclose(f);
+        if (!a->nome[0] || !a->comando[0]) continue;
+        if (icone[0]) {
+            snprintf(caminho, sizeof caminho, "/usr/share/aplicativos/icones/%s", icone);
+            a->icone = gr_carregar(caminho);
+        }
+        n_apps++;
+    }
+    closedir(d);
+    for (int i = 1; i < n_apps; i++)                         /* ordena: categoria, depois o nome */
+        for (int j = i; j > 0; j--) {
+            int c = strcmp(apps[j - 1].categoria, apps[j].categoria);
+            if (c < 0 || (c == 0 && strcmp(apps[j - 1].nome, apps[j].nome) <= 0)) break;
+            app_t t = apps[j]; apps[j] = apps[j - 1]; apps[j - 1] = t;
+        }
 }
 
 /* Redesenha um retângulo da tela e manda o vídeo mostrar (só a thread principal) */
@@ -136,9 +336,12 @@ static void desenhar(int x, int y, int l, int a)
                (size_t)l * sizeof(gr_cor));
     for (int i = 0; i < n_janelas; i++) {
         janela_t *j = ordem[i];
+        if (j->minimizada) continue;
         if (j->x >= x + l || j->y >= y + a || j->x + L(j) + SOMBRA <= x || j->y + A(j) + SOMBRA <= y) continue;
         moldura(&v, j, j->x - x, j->y - y);
     }
+    if (y + a > painel_y()) painel(&v, -x, -y);
+    if (menu_aberto && x < 6 + MENU_L + 6 && y + a > menu_y()) menu(&v, -x, -y);
     if (contorno.l) {
         gr_retangulo(&v, contorno.x - x, contorno.y - y, contorno.l, contorno.a, GR_CIANO);
         gr_retangulo(&v, contorno.x - x + 1, contorno.y - y + 1, contorno.l - 2, contorno.a - 2, GR_CIANO);
@@ -170,6 +373,8 @@ static void compor(int x, int y, int l, int a)
 }
 
 static void compor_janela(janela_t *j) { compor(j->x, j->y, L(j) + SOMBRA, A(j) + SOMBRA); }
+static void compor_painel(void) { compor(0, painel_y(), tela->largura, PAINEL); }
+static void compor_menu(void) { compor(0, menu_y(), 6 + MENU_L + 12, menu_altura() + 10); }
 
 static void fazer_fundo(void)
 {
@@ -182,10 +387,6 @@ static void fazer_fundo(void)
     int x = (l - w) / 2;
     x += gr_fonte_texto(fundo, negrito, x, a / 2 + 40, "Nova", 48, GR_RGBA(255, 255, 255, 110));
     gr_fonte_texto(fundo, negrito, x, a / 2 + 40, "Era", 48, GR_RGBA(255, 106, 0, 130));
-    gr_preencher(fundo, 0, a - 26, l, 26, GR_RGBA(0, 0, 0, 110));
-    gr_fonte_texto(fundo, normal, 12, a - 21, sessao ? "Arraste as janelas pela barra de título   ·   "
-                   "o X fecha   ·   Ctrl+Q sai da sessão" : "Arraste as janelas pela barra de título   ·   "
-                   "o X fecha   ·   Ctrl+Q sai", 14, GR_RGB(220, 228, 240));
 }
 
 /* ------------------------------ Conversar ------------------------------- */
@@ -221,6 +422,53 @@ static void para_frente(janela_t *j)
     if (antes) { evento(antes, JN_FOCO, 0, 0, 0, 0, 0, 0); compor_janela(antes); }
     evento(j, JN_FOCO, 0, 1, 0, 0, 0, 0);
     compor_janela(j);
+    compor_painel();
+}
+
+static void minimizar(janela_t *j)
+{
+    if (j->minimizada) return;
+    int era_frente = j == frente();
+    j->minimizada = 1;
+    if (arrastando == j) arrastando = NULL;
+    if (capturou == j) capturou = NULL;
+    compor_janela(j);
+    if (era_frente) {
+        evento(j, JN_FOCO, 0, 0, 0, 0, 0, 0);
+        janela_t *f = frente();
+        if (f) { evento(f, JN_FOCO, 0, 1, 0, 0, 0, 0); compor_janela(f); }
+    }
+    compor_painel();
+}
+
+static void restaurar(janela_t *j)
+{
+    if (j->minimizada) { j->minimizada = 0; compor_janela(j); }
+    para_frente(j);
+    compor_painel();
+}
+
+/* Maximizar (só quem muda de tamanho): ocupa a área toda; de novo, volta */
+static void maximizar(janela_t *j)
+{
+    if (!j->redim) return;
+    compor_janela(j);
+    jn_msg_t m;
+    memset(&m, 0, sizeof m);
+    m.tipo = JN_REDIMENSIONAR;
+    if (j->maximizada) {
+        j->maximizada = 0;
+        j->x = j->sx; j->y = j->sy;
+        m.l = j->sl; m.a = j->sa;
+    } else {
+        j->maximizada = 1;
+        j->sx = j->x; j->sy = j->y; j->sl = j->l; j->sa = j->a;
+        j->x = 0; j->y = 0;
+        m.l = tela->largura - 2;
+        m.a = area_a() - BARRA - 1;
+    }
+    compor_janela(j);
+    if (m.l != j->l || m.a != j->a) enviar(j, &m);
 }
 
 static void tirar(janela_t *j)
@@ -236,6 +484,7 @@ static void tirar(janela_t *j)
     munmap(j->conteudo.pontos, (size_t)j->l * (size_t)j->a * 4);
     j->usada = 0;
     compor(x, y, l, a);
+    compor_painel();
     if (era_frente && frente()) {
         evento(frente(), JN_FOCO, 0, 1, 0, 0, 0, 0);
         compor_janela(frente());
@@ -275,7 +524,7 @@ static void criar(int fd, jn_msg_t *m)
     j->x = 60 + 70 * k;
     j->y = 40 + 50 * k;
     if (j->x + L(j) > tela->largura) j->x = tela->largura - L(j);
-    if (j->y + A(j) > tela->altura - 26) j->y = tela->altura - 26 - A(j);
+    if (j->y + A(j) > area_a()) j->y = area_a() - A(j);
     if (j->x < 0) j->x = 0;
     if (j->y < 0) j->y = 0;
     ordem[n_janelas++] = j;
@@ -287,6 +536,7 @@ static void criar(int fd, jn_msg_t *m)
     janela_t *antes = n_janelas > 1 ? ordem[n_janelas - 2] : NULL;
     if (antes) { evento(antes, JN_FOCO, 0, 0, 0, 0, 0, 0); compor_janela(antes); }
     compor_janela(j);
+    compor_painel();
 }
 
 /* O programa redesenhou numa memória nova, do tamanho novo */
@@ -353,6 +603,7 @@ static void *conexao(void *arg)
             memcpy(j->titulo, m.titulo, sizeof j->titulo);
             j->titulo[sizeof j->titulo - 1] = 0;
             compor(j->x, j->y, L(j), BARRA);
+            compor_painel();
         }
         pthread_mutex_unlock(&g);
     }
@@ -370,6 +621,7 @@ static janela_t *embaixo(int x, int y)
 {
     for (int i = n_janelas - 1; i >= 0; i--) {
         janela_t *j = ordem[i];
+        if (j->minimizada) continue;
         if (x >= j->x && x < j->x + L(j) && y >= j->y && y < j->y + A(j)) return j;
     }
     return NULL;
@@ -380,7 +632,7 @@ static void mover(janela_t *j, int x, int y)
     if (x < 40 - L(j)) x = 40 - L(j);                 /* um pedaço da barra fica sempre na tela */
     if (x > tela->largura - 40) x = tela->largura - 40;
     if (y < 0) y = 0;
-    if (y > tela->altura - BARRA) y = tela->altura - BARRA;
+    if (y > area_a() - BARRA) y = area_a() - BARRA;
     if (x == j->x && y == j->y) return;
     int x0 = j->x, y0 = j->y;
     j->x = x;
@@ -408,7 +660,7 @@ static void mouse(int x, int y, int b, int roda)
         if (red_l < MIN_L) red_l = MIN_L;
         if (red_a < MIN_A) red_a = MIN_A;
         if (red_l > tela->largura - 2 - j->x) red_l = tela->largura - 2 - j->x;
-        if (red_a > tela->altura - BARRA - 1 - j->y) red_a = tela->altura - BARRA - 1 - j->y;
+        if (red_a > area_a() - BARRA - 1 - j->y) red_a = area_a() - BARRA - 1 - j->y;
         ret_t novo = { j->x, j->y, red_l + 2, red_a + BARRA + 1 };
         if (!(b & GR_ESQUERDO)) {                       /* soltou: o programa redesenha no tamanho novo */
             redimensionando = NULL;
@@ -436,15 +688,55 @@ static void mouse(int x, int y, int b, int roda)
         if (!b) capturou = NULL;
         return;
     }
+    if (menu_aberto) {                                  /* o menu aberto pega o mouse */
+        int sel = menu_item(x, y);
+        if (sel != menu_sel) { menu_sel = sel; compor_menu(); }
+        if (!apertou) return;
+        menu_aberto = 0;
+        compor_menu();
+        compor_painel();
+        if (sel == n_apps) sair(0);
+        else if (sel >= 0) abrir_app(&apps[sel]);
+        else if (y >= painel_y() && x < MENU_BOTAO_L + 6) return;   /* (o próprio botão: só fecha) */
+        if (sel >= 0 || y < painel_y()) return;
+    }
+    if (y >= painel_y()) {                              /* o painel */
+        if (!(apertou & GR_ESQUERDO)) return;
+        if (x < MENU_BOTAO_L + 6) { menu_aberto = 1; menu_sel = -1; compor_menu(); compor_painel(); return; }
+        if (x >= tela->largura - SAIR_L - 4) { sair(0); return; }
+        int bl = botao_l(n_usadas()), bx = MENU_BOTAO_L + 12;
+        for (int i = 0; i < MAX_JANELAS; i++) {
+            janela_t *w = &janelas[i];
+            if (!w->usada) continue;
+            if (x >= bx && x < bx + bl) {
+                if (w == frente()) minimizar(w);    /* a da frente: minimiza; as outras: vêm para a frente */
+                else restaurar(w);
+                return;
+            }
+            bx += bl;
+        }
+        return;
+    }
     janela_t *j = embaixo(x, y);
     if (roda && j && y >= j->y + BARRA)
         evento(j, JN_MOUSE, JN_RODA, x - j->x - 1, y - j->y - BARRA, b, 0, roda);
     if (!apertou || !j) return;
     para_frente(j);
     if (y < j->y + BARRA) {                             /* na barra de título */
+        static janela_t *ultima;
+        static u32 quando;
         int cx = j->x + L(j) - 16, cy = j->y + BARRA / 2;
-        if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= 81) evento(j, JN_FECHAR, 0, 0, 0, 0, 0, 0);
-        else if (apertou & GR_ESQUERDO) { arrastando = j; arr_dx = x - j->x; arr_dy = y - j->y; }
+        #define NO_BOTAO(bx) ((x - (bx)) * (x - (bx)) + (y - cy) * (y - cy) <= 81)
+        if (NO_BOTAO(cx)) evento(j, JN_FECHAR, 0, 0, 0, 0, 0, 0);
+        else if (NO_BOTAO(cx - 24)) minimizar(j);
+        else if (j->redim && NO_BOTAO(cx - 48)) maximizar(j);
+        else if (apertou & GR_ESQUERDO) {
+            u32 agora = (u32)sys_tempo();
+            if (ultima == j && agora - quando < 40) { maximizar(j); ultima = NULL; return; }   /* duplo clique */
+            ultima = j;
+            quando = agora;
+            arrastando = j; arr_dx = x - j->x; arr_dy = y - j->y;
+        }
         return;
     }
     if (j->redim && (apertou & GR_ESQUERDO) && x >= j->x + L(j) - CANTO && y >= j->y + A(j) - CANTO) {
@@ -455,6 +747,25 @@ static void mouse(int x, int y, int b, int roda)
     }
     capturou = j;
     evento(j, JN_MOUSE, JN_APERTOU, x - j->x - 1, y - j->y - BARRA, b, 0, 0);
+}
+
+/* Abre um aplicativo do menu: o comando, separado nos espaços */
+static void abrir_app(app_t *a)
+{
+    char cmd[64], *av[8];
+    int n = 0;
+    snprintf(cmd, sizeof cmd, "%s", a->comando);
+    for (char *p = strtok(cmd, " "); p && n < 7; p = strtok(NULL, " ")) av[n++] = p;
+    av[n] = NULL;
+    pid_t pid;
+    if (n && posix_spawnp(&pid, av[0], NULL, NULL, av, NULL) == 0 && n_filhos < MAX_FILHOS) filhos[n_filhos++] = pid;
+}
+
+/* Alt+Tab: a janela de trás vem para a frente (todas, uma de cada vez) */
+static void alternar(void)
+{
+    if (n_janelas < 2 && !(n_janelas == 1 && ordem[0]->minimizada)) return;
+    restaurar(ordem[0]);
 }
 
 static void *thread_mouse(void *x)
@@ -500,6 +811,8 @@ static void *thread_teclado(void *x)
         pthread_mutex_lock(&g);
         for (int i = 0; i < k; i++) {
             if (teclas[i] == CTRL_Q) sair(0);
+            if (teclas[i] == '\t' && (mods[i] & JN_ALT)) { alternar(); continue; }
+            if (menu_aberto && teclas[i] == 27) { menu_aberto = 0; compor_menu(); compor_painel(); continue; }
             evento(frente(), JN_TECLA, 0, 0, 0, mods[i], teclas[i], 0);
         }
         pthread_mutex_unlock(&g);
@@ -508,6 +821,25 @@ static void *thread_teclado(void *x)
 }
 
 /* ------------------------------ Começo ---------------------------------- */
+
+/* O relógio do painel: muda a cada minuto */
+static void *thread_relogio(void *x)
+{
+    (void)x;
+    int antes = -1;
+    for (;;) {
+        time_t agora = time(NULL);
+        int m = localtime(&agora)->tm_min;
+        if (m != antes) {
+            antes = m;
+            pthread_mutex_lock(&g);
+            compor(tela->largura - SAIR_L - RELOGIO_L, painel_y(), RELOGIO_L, PAINEL);
+            pthread_mutex_unlock(&g);
+        }
+        sleep(1);
+    }
+    return NULL;
+}
 
 /* Os programas que o servidor começou e já terminaram: recolhe (senão viram "zumbis") */
 static void *thread_filhos(void *x)
@@ -549,6 +881,7 @@ int main(int argc, char **argv)
     tela = gr_tela_abrir();
     if (!tela) { fprintf(stderr, "janelas: só no modo gráfico (bash run.sh grafico ou vnc)\n"); return 1; }
     fazer_fundo();
+    ler_apps();
     desenhar(0, 0, tela->largura, tela->altura);
     terminal_cru(1);
     signal(SIGINT, sair);
@@ -569,6 +902,7 @@ int main(int argc, char **argv)
 
     pthread_create(&t, NULL, thread_aceitar, (void *)(long)ouvir);
     pthread_create(&t, NULL, thread_filhos, NULL);
+    pthread_create(&t, NULL, thread_relogio, NULL);
 
     /* a thread principal desenha o que as outras marcaram */
     pthread_mutex_lock(&g);
