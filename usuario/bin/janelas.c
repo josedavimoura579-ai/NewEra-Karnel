@@ -462,10 +462,12 @@ static void maximizar(janela_t *j)
         m.l = j->sl; m.a = j->sa;
     } else {
         j->maximizada = 1;
-        j->sx = j->x; j->sy = j->y; j->sl = j->l; j->sa = j->a;
-        j->x = 0; j->y = 0;
         m.l = tela->largura - 2;
         m.a = area_a() - BARRA - 1;
+        j->sx = j->x; j->sy = j->y;
+        /* (se a volta anterior se perdeu e ela ainda está do tamanho da tela, guarda o tamanho de antes) */
+        if (!(j->sl && j->l == m.l && j->a == m.a)) { j->sl = j->l; j->sa = j->a; }
+        j->x = 0; j->y = 0;
     }
     compor_janela(j);
     if (m.l != j->l || m.a != j->a) enviar(j, &m);
@@ -527,13 +529,13 @@ static void criar(int fd, jn_msg_t *m)
     if (j->y + A(j) > area_a()) j->y = area_a() - A(j);
     if (j->x < 0) j->x = 0;
     if (j->y < 0) j->y = 0;
+    janela_t *antes = frente();               /* (a da frente de verdade: não uma minimizada) */
     ordem[n_janelas++] = j;
     r.tipo = JN_CRIADA;
     r.id = j->id;
     r.x = j->x;
     r.y = j->y;
     send(fd, &r, sizeof r, 0);
-    janela_t *antes = n_janelas > 1 ? ordem[n_janelas - 2] : NULL;
     if (antes) { evento(antes, JN_FOCO, 0, 0, 0, 0, 0, 0); compor_janela(antes); }
     compor_janela(j);
     compor_painel();
@@ -829,13 +831,13 @@ static void *thread_relogio(void *x)
     int antes = -1;
     for (;;) {
         time_t agora = time(NULL);
+        pthread_mutex_lock(&g);                    /* (o localtime devolve uma struct só, compartilhada) */
         int m = localtime(&agora)->tm_min;
         if (m != antes) {
             antes = m;
-            pthread_mutex_lock(&g);
             compor(tela->largura - SAIR_L - RELOGIO_L, painel_y(), RELOGIO_L, PAINEL);
-            pthread_mutex_unlock(&g);
         }
+        pthread_mutex_unlock(&g);
         sleep(1);
     }
     return NULL;
@@ -845,7 +847,14 @@ static void *thread_relogio(void *x)
 static void *thread_filhos(void *x)
 {
     (void)x;
-    for (;;) if (wait(NULL) < 0) sleep(1);
+    for (;;) {
+        pid_t pid = wait(NULL);
+        if (pid < 0) { sleep(1); continue; }
+        pthread_mutex_lock(&g);                    /* tira da lista (senão ela enche e o sair erra o pid) */
+        for (int i = 0; i < n_filhos; i++)
+            if (filhos[i] == pid) { filhos[i] = filhos[--n_filhos]; break; }
+        pthread_mutex_unlock(&g);
+    }
     return NULL;
 }
 
