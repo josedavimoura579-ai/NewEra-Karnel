@@ -518,6 +518,7 @@ degraus, e cada fase já entrega algo usável. Detalhes em
   - [x] Etapa 9 — **o livro e o lançamento**: o Livro 1 com a parte gráfica (capítulos 16 a 23), o guia de instalação com o modo gráfico, e o **NEFS 0.3**: a ISO que liga em modo gráfico
 - [ ] **Fase 6 — a área de trabalho do NovaEra e o modo pronto** (plano em 9 etapas: [`nefs/FASE6.md`](nefs/FASE6.md)): painel, menu, janelas, gerenciador de arquivos e terminal gráfico (no estilo do XFCE), pacotes e um **instalador estilo Debian/Ubuntu** com a opção "com área de trabalho"
   - [x] Etapa 1 — **o teclado brasileiro**: ABNT2 com ç e acentos, as setas e as teclas especiais; o histórico e a edição da linha no terminal; o comando `layout` ([livro, capítulo 24](nefs/livro/24-o-teclado.md))
+  - [x] Etapa 2 — **o painel e o menu**: o menu dos programas, as janelas abertas, o relógio; minimizar, maximizar e Alt+Tab ([livro, capítulo 25](nefs/livro/25-o-painel-e-o-menu.md))
 - [ ] **Fase 7 — rede e o XFCE4 de verdade**: TCP/IP, porte do GCC ou do clang, do X11, do GTK e do **XFCE4**
 
 ---

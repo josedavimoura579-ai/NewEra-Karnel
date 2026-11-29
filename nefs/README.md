@@ -99,6 +99,7 @@ A pasta [`livro/`](livro/) tem o Livro 1, em português:
 22. [O terminal gráfico](livro/22-o-terminal-grafico.md)
 23. [O modo gráfico no boot](livro/23-o-modo-grafico-no-boot.md)
 24. [O teclado brasileiro](livro/24-o-teclado.md)
+25. [O painel e o menu](livro/25-o-painel-e-o-menu.md)
 
 ### Livro 2: o guia de instalação (`nefs guia`)
 

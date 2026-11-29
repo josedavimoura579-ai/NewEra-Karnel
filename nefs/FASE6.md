@@ -65,7 +65,7 @@ Cada etapa termina com algo testável no QEMU (e uma foto da tela).
     sem o mapa, o `teclado=us`). Conferido no QEMU: "ação, você, à, pôr é
     Ç"; o histórico; inserir no meio da linha; os acentos no `term` e no
     bloco.
-- [ ] **Etapa 2 — o painel e o menu**
+- [x] **Etapa 2 — o painel e o menu** ([livro, capítulo 25](livro/25-o-painel-e-o-menu.md))
   - o painel embaixo: o botão do menu (com a logo), a lista das janelas
     abertas, o relógio e o botão de sair
   - o menu dos aplicativos (lidos de `/usr/share/aplicativos/`), por
@@ -74,6 +74,17 @@ Cada etapa termina com algo testável no QEMU (e uma foto da tela).
     maximizar (duplo clique na barra), Alt+Tab
   - *Teste: abrir três programas pelo menu, minimizar um e trazê-lo de
     volta pelo painel.*
+  - Feito: o painel e o menu são desenhados pelo próprio servidor de
+    janelas (a "casca", como no GNOME). O painel: o botão NovaEra, um
+    botão por janela (trazer para a frente / minimizar; as minimizadas
+    apagadas), o relógio e o sair. O menu lê os `.app` de
+    `/usr/share/aplicativos/` (nome, comando, categoria, ícone) e agrupa
+    por categoria; os ícones próprios saem de `ferramentas/icones/gerar.py`.
+    Na barra de título: maximizar, minimizar e fechar; o duplo clique
+    maximiza. Alt+Tab (o driver manda Esc + Tab). As janelas ficam acima
+    do painel. Conferido no QEMU: abrir a calculadora e o relógio pelo
+    menu, minimizar o relógio e trazê-lo pelo painel, maximizar o
+    terminal com duplo clique, Alt+Tab.
 - [ ] **Etapa 3 — mais controles**
   - para a `janela.h`: lista com rolagem, barra de rolagem, área de texto
     de várias linhas, menus (o de cima da janela e o do botão direito),
